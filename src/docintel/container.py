@@ -1,0 +1,99 @@
+"""The one place that chooses. Settings go in, a wired-up application comes out.
+
+Nothing else in the code knows which database, queue or model it is talking to, or whether that is on a laptop or on AWS.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from functools import lru_cache
+
+from .config import Settings, get_settings
+from .db import Database, PostgresDatabase
+from .ingestion.pipeline import Pipeline
+from .ingestion.service import DocumentService
+from .ingestion.worker import Worker
+from .models.gateway import LLM, Gateway
+from .ports import Embedder, JobQueue, ObjectStore, Ocr
+
+
+@dataclass
+class App:
+    settings: Settings
+    db: Database
+    store: ObjectStore
+    queue: JobQueue
+    documents: DocumentService
+    worker: Worker
+
+
+def make_llm(name: str) -> LLM:
+    if name == "offline":
+        from .models.offline import OfflineLLM
+        return OfflineLLM()
+    from .models.langchain_llm import LangChainLLM
+    return LangChainLLM(name)
+
+
+def make_embedder(s: Settings) -> Embedder:
+    if s.embedder == "hash":
+        from .adapters.embeddings import HashEmbedder
+        return HashEmbedder(s.embed_dim)
+    if s.embedder == "openai":
+        from .adapters.embeddings import OpenAIEmbedder
+        return OpenAIEmbedder(s.embed_dim)
+    from .adapters.embeddings import FastEmbedder
+    return FastEmbedder()
+
+
+def make_storage(s: Settings, db: Database) -> tuple[ObjectStore, JobQueue]:
+    """The first two boxes that moved to the cloud. They move together: S3 announces a new file on SQS, and nowhere else."""
+    if s.storage == "s3" and s.queue != "sqs":
+        raise ValueError("STORAGE=s3 needs QUEUE=sqs, because S3 puts every new file on that queue")
+    if s.storage == "s3":
+        from .adapters.aws import S3Store
+        store: ObjectStore = S3Store(s.s3_bucket, s.aws_region)
+    else:
+        from .adapters.storage import LocalStore
+        store = LocalStore(s.data_dir / "uploads", s.auth_secret)
+    if s.queue == "sqs":
+        from .adapters.aws import SqsQueue
+        return store, SqsQueue(s.sqs_queue_url, s.aws_region)
+    from .adapters.queue import PostgresQueue
+    return store, PostgresQueue(db)
+
+
+def make_readers(s: Settings, llm: Gateway) -> tuple[Ocr, Ocr | None]:
+    """Who reads a page that is only a photo, and who reads a chart inside a page."""
+    from .adapters.ocr import TesseractOcr
+    from .adapters.vision import LlamaParseReader, ModelReader
+
+    ocr = LlamaParseReader(s.llamaparse_tier, instead=TesseractOcr()) if s.ocr == "llamaparse" else TesseractOcr()
+    if s.figures == "llamaparse":
+        return ocr, LlamaParseReader(s.llamaparse_tier)
+    return ocr, ModelReader(llm) if s.figures == "model" else None
+
+
+def build(settings: Settings) -> App:
+    db = PostgresDatabase(settings.database_url)
+    store, queue = make_storage(settings, db)
+    llm = Gateway(
+        main=make_llm(settings.model),
+        small=make_llm(settings.small_model) if settings.small_model else None,
+        fallback=make_llm(settings.fallback_model) if settings.fallback_model else None,
+    )
+    embedder = make_embedder(settings)
+    if embedder.dim != settings.embed_dim:
+        raise ValueError(f"EMBED_DIM is {settings.embed_dim} but {embedder.name} makes {embedder.dim} numbers")
+    ocr, figures = make_readers(settings, llm)
+    pipeline = Pipeline(db, store, ocr, llm, embedder, settings, figures)
+    documents = DocumentService(db, store, queue, settings)
+    return App(
+        settings=settings, db=db, store=store, queue=queue, documents=documents,
+        worker=Worker(db, queue, pipeline, documents, settings),
+    )
+
+
+@lru_cache
+def get_app() -> App:
+    return build(get_settings())
