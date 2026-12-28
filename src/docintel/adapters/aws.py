@@ -1,4 +1,4 @@
-"""The AWS side of two ports: files in S3, jobs in SQS. The rest of the code does not know that this file exists."""
+"""The AWS side: files in S3, jobs in SQS, and the way into Aurora. The rest of the code does not know that this file exists."""
 
 from __future__ import annotations
 
@@ -71,3 +71,8 @@ def job_from_message(body: str, attempt: int, receipt: str = "") -> Job | None:
         tenant_id, document_id, _ = unquote_plus(record["s3"]["object"]["key"]).split("/", 2)
         return Job(tenant_id, document_id, attempt, receipt)
     return None                                          # S3 sends a test message when the event is set up
+
+
+def database_token(host: str, port: int, user: str, region: str) -> str:
+    """A password that lives for 15 minutes, made from the caller's IAM role. Nothing to store, nothing to leak."""
+    return boto3.client("rds", region_name=region).generate_db_auth_token(DBHostname=host, Port=port, DBUsername=user)

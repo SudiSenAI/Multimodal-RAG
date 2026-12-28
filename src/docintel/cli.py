@@ -2,6 +2,9 @@
 
     docintel migrate              create or update the database
     docintel load [core]          upload the 16 sample documents and process them (--again to process them again)
+    docintel load library         the big set: 40 suppliers, 240 invoices   (scripts/make_library.py first)
+    docintel load real            real contracts from public filings        (scripts/get_real_contracts.py first)
+    docintel ask "question"       ask as Halvern Robotics (--strategy naive|hybrid|..., --tenant osterly)
     docintel worker               process uploads for ever
     docintel serve                run the web app
 """
@@ -24,6 +27,8 @@ DATA = ROOT / "data"
 # Each pack is a list of (company, folder).
 PACKS = {
     "core": [("halvern", "samples/halvern"), ("osterly", "samples/osterly")],
+    "library": [("halvern-full", "samples/halvern"), ("halvern-full", "library")],
+    "real": [("real", "real")],
 }
 
 
@@ -74,6 +79,10 @@ def main() -> None:
     p.add_argument("pack", nargs="?", default="core", choices=PACKS)
     p.add_argument("--workers", type=int, default=4)
     p.add_argument("--again", action="store_true", help="process documents that are already there once more")
+    p = sub.add_parser("ask")
+    p.add_argument("question")
+    p.add_argument("--strategy", default="auto")
+    p.add_argument("--tenant", default="halvern")
     sub.add_parser("worker")
     p = sub.add_parser("serve")
     p.add_argument("--port", type=int, default=8000)
@@ -83,7 +92,7 @@ def main() -> None:
     if args.command == "migrate":
         from .db import migrate
         s = get_settings()
-        print("Applied:", ", ".join(migrate(s.admin_database_url, s.embed_dim)) or "nothing new")
+        print("Applied:", ", ".join(migrate(s.admin_database_url, s.embed_dim, s.aws_region if s.database_iam else "")) or "nothing new")
         return
     if args.command == "serve":
         import uvicorn
@@ -104,3 +113,12 @@ def run(app, args) -> None:
     elif args.command == "worker":
         logging.getLogger("docintel.worker").setLevel(logging.INFO)
         app.worker.run_forever()
+    elif args.command == "ask":
+        answer = app.assistant.ask(User(id="cli", tenant_id=args.tenant), args.question, args.strategy,
+                                   on_step=lambda s: print("  ·", {k: v for k, v in s.items() if k != "kind"}, file=sys.stderr))
+        print(f"\n{answer.text}\n")
+        for c in answer.citations:
+            print(f"  [{c.number}] {c.document}, page {c.page}" + (f", {c.section}" if c.section else ""))
+        for w in answer.warnings:
+            print(f"  ! {w}")
+        print(f"  {answer.route} · {answer.strategy} · {answer.latency_ms} ms · ${answer.cost_usd:.5f}")

@@ -8,13 +8,16 @@ from __future__ import annotations
 from dataclasses import dataclass
 from functools import lru_cache
 
+from .assistant import Assistant
 from .config import Settings, get_settings
 from .db import Database, PostgresDatabase
 from .ingestion.pipeline import Pipeline
 from .ingestion.service import DocumentService
 from .ingestion.worker import Worker
 from .models.gateway import LLM, Gateway
-from .ports import Embedder, JobQueue, ObjectStore, Ocr
+from .ports import Embedder, JobQueue, ObjectStore, Ocr, Reranker
+from .retrieval.search import Search
+from .retrieval.strategies import Retriever
 
 
 @dataclass
@@ -25,6 +28,8 @@ class App:
     queue: JobQueue
     documents: DocumentService
     worker: Worker
+    retriever: Retriever
+    assistant: Assistant
 
 
 def make_llm(name: str) -> LLM:
@@ -44,6 +49,13 @@ def make_embedder(s: Settings) -> Embedder:
         return OpenAIEmbedder(s.embed_dim)
     from .adapters.embeddings import FastEmbedder
     return FastEmbedder()
+
+
+def make_reranker(s: Settings) -> Reranker | None:
+    if s.reranker == "none":
+        return None
+    from .adapters.embeddings import CrossEncoderReranker
+    return CrossEncoderReranker()
 
 
 def make_storage(s: Settings, db: Database) -> tuple[ObjectStore, JobQueue]:
@@ -75,7 +87,7 @@ def make_readers(s: Settings, llm: Gateway) -> tuple[Ocr, Ocr | None]:
 
 
 def build(settings: Settings) -> App:
-    db = PostgresDatabase(settings.database_url)
+    db = PostgresDatabase(settings.database_url, iam_region=settings.aws_region if settings.database_iam else "")
     store, queue = make_storage(settings, db)
     llm = Gateway(
         main=make_llm(settings.model),
@@ -85,12 +97,15 @@ def build(settings: Settings) -> App:
     embedder = make_embedder(settings)
     if embedder.dim != settings.embed_dim:
         raise ValueError(f"EMBED_DIM is {settings.embed_dim} but {embedder.name} makes {embedder.dim} numbers")
+    retriever = Retriever(Search(db), embedder, make_reranker(settings), llm, settings)
     ocr, figures = make_readers(settings, llm)
     pipeline = Pipeline(db, store, ocr, llm, embedder, settings, figures)
     documents = DocumentService(db, store, queue, settings)
     return App(
         settings=settings, db=db, store=store, queue=queue, documents=documents,
         worker=Worker(db, queue, pipeline, documents, settings),
+        retriever=retriever,
+        assistant=Assistant(llm, retriever, settings),
     )
 
 

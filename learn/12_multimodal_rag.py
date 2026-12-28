@@ -4,7 +4,6 @@ Three ways to read it: OCR (cheap, loses the layout), a vision model (costs more
 such as ColPali (search the pictures themselves; more storage, best for charts and forms).
 """
 
-from io import BytesIO
 from pathlib import Path
 
 import pypdf
@@ -26,7 +25,6 @@ class Invoice(BaseModel):
     total: float
 
 
-image = BytesIO()
-page.save(image, format="PNG")
-seen = model("Read this invoice.", "Fill in the fields.", Invoice, image=image.getvalue())
+page.save("/tmp/page.png")
+seen = model("Read this invoice.", "Fill in the fields.", Invoice, image=Path("/tmp/page.png").read_bytes())
 print("\n3. Vision model:", seen or "(set MODEL in .env to try this)")

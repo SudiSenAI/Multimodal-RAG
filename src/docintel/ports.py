@@ -3,17 +3,22 @@
 Business code imports these and never a database driver or a cloud library. The working versions live in adapters/, and
 container.py is the only file that knows which one is used. We move to the cloud one port at a time.
 
-    port           laptop               cloud
-    ObjectStore    a folder             S3                 this step
-    JobQueue       a Postgres table     SQS                this step
-    Ocr            Tesseract            LlamaParse         this step, also for charts
-    Embedder       fastembed (free)     OpenAI
+    port           laptop                  cloud
+    ObjectStore    a folder                S3
+    JobQueue       a Postgres table        SQS
+    Ocr            Tesseract               LlamaParse, also for charts
+    Embedder       fastembed (free)        OpenAI
+    Reranker       a small cross-encoder
+
+The database is not in this list: see db.py. Postgres on the laptop and Aurora on AWS speak the same language, so only its address changes.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Protocol
+
+from .domain import Hit
 
 
 @dataclass
@@ -56,3 +61,8 @@ class Embedder(Protocol):
 
     def documents(self, texts: list[str]) -> list[list[float]]: ...
     def query(self, text: str) -> list[float]: ...
+
+
+class Reranker(Protocol):
+    def rank(self, query: str, hits: list[Hit]) -> list[Hit]:
+        """Return the hits in a better order. score becomes relevance to the query, from 0 to 1."""
