@@ -1,23 +1,46 @@
 # Multimodal RAG
 
-A document intelligence system for contracts, invoices, policies and manuals. It ingests PDFs, including scans and pages whose numbers exist only in a chart, extracts and validates their fields, and answers questions about them with page-level citations.
+A production-level hybrid agentic RAG system for contracts, invoices, policies and manuals. It ingests PDFs, including scans and pages whose numbers exist only in a chart, extracts and validates their fields, and answers questions about them with page-level citations.
 
 Simple questions go to hybrid search with re-ranking and linked-document expansion. Questions that need counting, comparison or several documents go to an agent with a fixed set of tools, including read-only SQL. The agent can propose an action, such as disputing an invoice, but only a person can approve it.
 
-The Python package and command line tool are called `docintel`. The same code runs on one machine with no API key, or on AWS.
+The system is implemented with increasing levels of complexity. Each branch focuses on one part of the pipeline and includes everything from the branches before it, and `main` holds the complete system.
+
+It runs on one machine with no API key, or on AWS with the same code. The AWS deployment has no compute cost while nobody uses it, and limits on workers and model spend while somebody does. The Python package and command line tool are called `docintel`.
 
 ## Contents
 
+- [Branches](#branches)
 - [Features](#features)
 - [Architecture](#architecture)
 - [Getting started](#getting-started)
 - [Usage](#usage)
 - [Configuration](#configuration)
 - [Evaluation](#evaluation)
+- [Cost and scaling](#cost-and-scaling)
 - [Deploying to AWS](#deploying-to-aws)
 - [Operations](#operations)
 - [Security](#security)
 - [Development](#development)
+
+## Branches
+
+| Branch | Focus | What it adds |
+|---|---|---|
+| `01-document-ingestion` | Turning PDFs into checked, structured data | Signed uploads, job queue and workers, OCR, chart reading, typed extraction, validation rules, review screen, multi-tenant PostgreSQL, S3 and SQS adapters |
+| `02-search-optimization` | Finding the right passage | Hybrid search, rank fusion, re-ranking, links between documents, eight retrieval strategies, cited and checked answers, the **Ask** tab, Aurora support |
+| `03-agentic-orchestration` | Choosing the cheapest way to answer | Router, tool-using agent, text-to-SQL, human approval, golden-set evaluation, answer cache, rate limits, daily budget, traces and Langfuse |
+| `04-serverless-deployment` | Running at no compute cost when idle | Lambda functions, container images, IAM permissions, secrets, deploy and destroy scripts, Bedrock and Textract adapters, LLM re-ranker |
+| `main` | The complete system | Same code as `04-serverless-deployment` |
+
+This README describes `main`. On an earlier branch, the features, commands and settings of later branches are not available yet. After switching to a later branch, update the dependencies, the database and the documents:
+
+```bash
+git switch 03-agentic-orchestration
+uv sync --all-extras
+uv run docintel migrate
+uv run docintel load --again
+```
 
 ## Features
 
@@ -26,12 +49,14 @@ The Python package and command line tool are called `docintel`. The same code ru
 | Multimodal ingestion | Reads the PDF text layer, uses OCR for scanned pages, and sends charts and photos inside a page to a vision model or LlamaParse |
 | Structured extraction | Classifies each document and fills a typed schema: invoice, contract, amendment or policy |
 | Validation | Checks invoice arithmetic, dates and required fields in code, and routes failures to a review screen |
-| Document graph | Links amendments to contracts, invoices to contracts, and new policies to the ones they replace |
+| Graph RAG | Links amendments to contracts, invoices to contracts, and new policies to the ones they replace |
 | Retrieval | Eight interchangeable strategies, from plain vector search to corrective RAG |
-| Agentic RAG | A LangGraph router and a step-limited agent with six tools, including validated text-to-SQL |
+| Cost-aware routing | Sends each question down the cheapest path that can answer it: cache, single search or agent |
+| Agentic RAG | A step-limited LangGraph agent with six tools, including validated text-to-SQL |
 | Grounded answers | Verifies every citation and flags numbers that do not appear in the cited sources |
 | Multi-tenancy | Isolates companies with PostgreSQL row-level security |
-| Operations | Per-request traces, cost tracking, rate limits, a daily budget, a semantic cache and optional Langfuse export |
+| Cost control | No compute cost when idle on AWS, a daily model budget, and limits on workers and database capacity |
+| Operations | Per-request traces, cost tracking, rate limits and optional Langfuse export |
 
 ## Architecture
 
@@ -134,9 +159,17 @@ The default strategy is `advanced`:
 | `corrective` | `advanced`, then grades the sources and searches again if they are weak |
 | `long_context` | Skips search and sends the library to the model, up to 400,000 characters |
 
-The document graph is stored in the PostgreSQL table `links`, with three relations: `amends`, `replaces` and `billed_under`. There is no separate graph database.
-
 **Planned: BM25.** Keyword results are currently ranked with PostgreSQL's `ts_rank_cd`, which gives rare terms no extra weight. BM25 ranking will be implemented in a future branch. The change is limited to the keyword search step (`Search.by_words` in `retrieval/search.py`) and its index, because rank fusion combines positions rather than scores.
+
+### Graph RAG
+
+Some answers depend on a document that the search does not find. A contract says 60 days' notice, and an amendment with different wording changed it to 90. Following a link between the two documents finds it.
+
+| Level | Where | Approach |
+|---|---|---|
+| Basic | [`learn/09_graph_rag.py`](learn/09_graph_rag.py) | A short standalone script that follows typed links between documents |
+| In this pipeline | `ingestion/link.py`, `retrieval/search.py` | Links are created during ingestion and stored in the PostgreSQL table `links`, with the relations `amends`, `replaces` and `billed_under`. Retrieval follows them without a separate graph database |
+| Advanced | [enterprise-graphrag](https://github.com/SudiSenAI/enterprise-graphrag) | A full knowledge graph in Neo4j for multi-hop reasoning across many sources, in its own repository |
 
 ### Routing and the agent
 
@@ -149,7 +182,15 @@ flowchart LR
     T -->|done or step limit| C[Check numbers] --> E
 ```
 
-The router sends questions that are answered in one or two places to a single search. Everything else goes to the agent, which loses access to its tools after `AGENT_MAX_STEPS` and must answer with what it has.
+The router keeps the cost of each question as low as its difficulty allows. It uses the small model, and picks the cheapest path that can answer:
+
+| Path | Used for | Approximate model cost |
+|---|---|---|
+| Cache | A question the same company already asked, while its documents are unchanged | No language model call |
+| Lookup | A fact written in one or two places | $0.0001 |
+| Analysis | Counting, comparing, calculating or proposing an action | $0.0004 |
+
+Most questions are lookups, so they never pay for an agent. Analysis questions go to the agent, which loses access to its tools after `AGENT_MAX_STEPS` and must answer with what it has. To save time, a search starts while the router is still deciding.
 
 | Tool | Purpose |
 |---|---|
@@ -414,6 +455,42 @@ One question is worth 2.6 points, so differences of a few points are not meaning
 | `advanced` | 100% (88%) | 98% (64%) | 91% (70%) |
 
 Raw results are in `data/evals/`.
+
+## Cost and scaling
+
+The AWS architecture is built so that nothing runs when nobody uses it. Compute costs $0 while idle, and only storage is billed, at about $0.20 a month.
+
+| Component | Idle | In use |
+|---|---|---|
+| Function URL, web app and worker (Lambda) | $0 | 1 million requests a month free, then per use |
+| Database (Aurora PostgreSQL) | $0 compute, $0.10 per GB a month | $0.12 per capacity unit (ACU) and hour while awake |
+| Files, queue and secrets (S3, SQS, Parameter Store) | Cents | Cents |
+| Container images (ECR) | $0.10 per GB a month | Same |
+| Language model | $0 | About $0.0002 per document and $0.00016 per routed question |
+
+For example, 500 documents, 1,000 questions and two ACU-hours come to about $0.50, without storage. The usual fixed costs are left out on purpose: a NAT gateway ($33 a month), a load balancer ($16) and an always-on database ($44).
+
+Prices are from December 2026 with a low-cost model (`gpt-6-luna`). They vary by region and model.
+
+### Protection against runaway cost
+
+| Limit | Default | Where to change it |
+|---|---|---|
+| Model spend per day, checked before every model call | $1 | `DAILY_BUDGET_USD`, or `TF_VAR_daily_ai_budget_usd` on AWS |
+| Workers running at once | 3 | `maximum_concurrency` in `infra/functions.tf` |
+| Database capacity | 2 ACUs | `MaxCapacity` in `infra/database.sh` |
+| Agent steps per question | 8 | `AGENT_MAX_STEPS` |
+| Questions per user and minute | 20 | `REQUESTS_PER_MINUTE` |
+| Attempts per document | 3, then the dead-letter queue and an alarm | `MAX_ATTEMPTS`, and `maxReceiveCount` in `infra/files_and_queue.tf` |
+| AWS billing alert by email | At 50% and 100% of $5 a month | `TF_VAR_monthly_budget_usd`, `TF_VAR_alert_email` |
+
+When many files arrive at once, they wait in the queue instead of starting more workers. At about six seconds per file, three workers process 500 files in roughly 17 minutes. Model calls that are already running when the daily budget is reached still finish, so spend can end slightly above it.
+
+### Why Lambda
+
+Work arrives in bursts, and each job is short. The longest jobs take 5 to 7 minutes, well inside the [30 minutes](https://docs.aws.amazon.com/lambda/latest/dg/gettingstarted-limits.html) that a Lambda function can run. Lambda bills only for the time a job takes, and starts more workers by itself up to the limit above, so there is no server to pay for between jobs.
+
+The functions are deployed with a timeout of 120 seconds, which covers typical documents. Before processing documents that take longer, raise `timeout` in `infra/functions.tf` and `visibility_timeout_seconds` (360) in `infra/files_and_queue.tf`. The second value must stay higher than the first, or a job can run twice.
 
 ## Deploying to AWS
 
