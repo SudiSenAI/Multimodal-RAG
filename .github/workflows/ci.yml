@@ -6,13 +6,15 @@ jobs:
     services:
       db:
         image: pgvector/pgvector:pg17
-        env: { POSTGRES_PASSWORD: postgres }
+        env: { POSTGRES_PASSWORD: postgres, POSTGRES_DB: docintel }
         ports: ["5433:5432"]
         options: --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 2s --health-retries 30
     steps:
       - uses: actions/checkout@v5
       - run: sudo apt-get install -y tesseract-ocr
       - uses: astral-sh/setup-uv@v7
-      - run: uv sync --locked --extra local --extra aws --extra llamaparse
+      - run: uv sync --locked --extra local --extra aws --extra llamaparse --extra langfuse
       - run: uv run ruff check .
       - run: uv run pytest
+      # The quality gate: right page found, fields read correctly, no company sees another one. Free, because no model is called.
+      - run: uv run docintel migrate && uv run docintel load && uv run docintel eval --strategies advanced --gate

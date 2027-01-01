@@ -15,6 +15,9 @@ from .ingestion.pipeline import Pipeline
 from .ingestion.service import DocumentService
 from .ingestion.worker import Worker
 from .models.gateway import LLM, Gateway
+from .platform.cache import AnswerCache
+from .platform.guard import Budget, RateLimiter
+from .platform.tracing import follow
 from .ports import Embedder, JobQueue, ObjectStore, Ocr, Reranker
 from .retrieval.search import Search
 from .retrieval.strategies import Retriever
@@ -30,6 +33,8 @@ class App:
     worker: Worker
     retriever: Retriever
     assistant: Assistant
+    limiter: RateLimiter
+    budget: Budget
 
 
 def make_llm(name: str) -> LLM:
@@ -86,13 +91,23 @@ def make_readers(s: Settings, llm: Gateway) -> tuple[Ocr, Ocr | None]:
     return ocr, ModelReader(llm) if s.figures == "model" else None
 
 
+def watch(s: Settings) -> None:
+    """Without a key nothing is sent anywhere, and the langfuse package does not even have to be installed."""
+    if s.langfuse_public_key:
+        from .platform.langfuse import LangfuseFollower
+        follow(LangfuseFollower(s.langfuse_public_key, s.langfuse_secret_key, s.langfuse_base_url))
+
+
 def build(settings: Settings) -> App:
+    watch(settings)
     db = PostgresDatabase(settings.database_url, iam_region=settings.aws_region if settings.database_iam else "")
     store, queue = make_storage(settings, db)
+    budget = Budget(db, settings.daily_budget_usd)
     llm = Gateway(
         main=make_llm(settings.model),
         small=make_llm(settings.small_model) if settings.small_model else None,
         fallback=make_llm(settings.fallback_model) if settings.fallback_model else None,
+        before_call=budget.check, after_call=budget.add,
     )
     embedder = make_embedder(settings)
     if embedder.dim != settings.embed_dim:
@@ -105,7 +120,8 @@ def build(settings: Settings) -> App:
         settings=settings, db=db, store=store, queue=queue, documents=documents,
         worker=Worker(db, queue, pipeline, documents, settings),
         retriever=retriever,
-        assistant=Assistant(llm, retriever, settings),
+        assistant=Assistant(db, llm, retriever, AnswerCache(db, settings.cache_similarity, settings.cache_enabled), settings),
+        limiter=RateLimiter(db, settings.requests_per_minute), budget=budget,
     )
 
 
