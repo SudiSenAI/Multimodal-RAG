@@ -8,7 +8,8 @@ import pytest
 from conftest import HALVERN, SAMPLES, add, drain
 from moto import mock_aws
 
-from docintel.adapters.aws import S3Store, SqsQueue, job_from_message
+from docintel import lambda_worker
+from docintel.adapters.aws import S3Store, SqsQueue, job_from_message, load_secrets
 from docintel.container import make_storage
 from docintel.ports import Job
 
@@ -51,6 +52,30 @@ def test_sqs_hides_a_job_until_it_is_done(aws):
     assert again.attempt == 2
     queue.done(again)
     assert queue.receive() is None
+
+
+def test_secrets_are_loaded_into_the_environment(aws, monkeypatch):
+    monkeypatch.setenv("ACCESS_CODE", "")
+    boto3.client("ssm", region_name=REGION).put_parameter(Name="/docintel/ACCESS_CODE", Value="open-sesame", Type="SecureString")
+    load_secrets("/docintel/", REGION)
+    import os
+
+    assert os.environ["ACCESS_CODE"] == "open-sesame"
+
+
+def test_the_lambda_worker_processes_an_s3_event(app, monkeypatch):
+    data = (SAMPLES / "halvern" / "invoice-OR-1190.pdf").read_bytes()
+    doc = app.documents.start_upload(HALVERN, "bill.pdf", hashlib.sha256(data).hexdigest(), len(data))["document_id"]
+    key = f"halvern/{doc}/bill.pdf"
+    app.store.put(key, data)
+    monkeypatch.setattr(lambda_worker, "get_app", lambda: app)
+    record = {"messageId": "m1", "body": s3_event(key), "attributes": {"ApproximateReceiveCount": "1"}}
+    assert lambda_worker.handler({"Records": [record]}, None) == {"batchItemFailures": []}
+    assert app.documents.get(HALVERN, doc)["status"] == "ready"
+
+    monkeypatch.setattr(app.store, "get", lambda k: (_ for _ in ()).throw(TimeoutError("slow")))
+    app.documents.reprocess(HALVERN, doc)
+    assert lambda_worker.handler({"Records": [record]}, None) == {"batchItemFailures": [{"itemIdentifier": "m1"}]}
 
 
 def test_s3_without_sqs_is_refused(app):

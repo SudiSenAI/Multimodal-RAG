@@ -1,14 +1,19 @@
-"""The AWS side: files in S3, jobs in SQS, and the way into Aurora. The rest of the code does not know that this file exists."""
+"""The AWS side of every port. The rest of the code does not know that this file exists."""
 
 from __future__ import annotations
 
 import base64
 import json
+from concurrent.futures import ThreadPoolExecutor
 
 import boto3
 from botocore.config import Config
 
+from ..models.prices import cost_usd
+from ..platform.tracing import add_usage
 from ..ports import Job, UploadLink
+
+RETRIES = Config(retries={"mode": "adaptive", "max_attempts": 5})
 
 
 class S3Store:
@@ -71,6 +76,59 @@ def job_from_message(body: str, attempt: int, receipt: str = "") -> Job | None:
         tenant_id, document_id, _ = unquote_plus(record["s3"]["object"]["key"]).split("/", 2)
         return Job(tenant_id, document_id, attempt, receipt)
     return None                                          # S3 sends a test message when the event is set up
+
+
+class TextractOcr:
+    def __init__(self, region: str):
+        self.textract = boto3.client("textract", region_name=region, config=RETRIES)
+
+    def read(self, png: bytes) -> str:
+        out = self.textract.detect_document_text(Document={"Bytes": png})
+        lines = [b for b in out["Blocks"] if b["BlockType"] == "LINE"]
+        rows: list[list[dict]] = []                      # put words on the same height back on the same line
+        for line in sorted(lines, key=lambda b: b["Geometry"]["BoundingBox"]["Top"]):
+            top = line["Geometry"]["BoundingBox"]["Top"]
+            if rows and abs(rows[-1][0]["Geometry"]["BoundingBox"]["Top"] - top) < 0.008:
+                rows[-1].append(line)
+            else:
+                rows.append([line])
+        return "\n".join(" ".join(b["Text"] for b in sorted(r, key=lambda b: b["Geometry"]["BoundingBox"]["Left"])) for r in rows)
+
+
+class BedrockEmbedder:
+    """Titan Text Embeddings V2. One text per call, so documents are sent a few at a time in parallel."""
+
+    def __init__(self, model: str, dim: int, region: str):
+        self.name, self.model, self.dim = f"bedrock:{model}", model, dim
+        self.bedrock = boto3.client("bedrock-runtime", region_name=region, config=RETRIES)
+
+    def _one(self, text: str) -> tuple[list[float], int]:
+        body = json.dumps({"inputText": text[:20_000], "dimensions": self.dim, "normalize": True})
+        out = json.loads(self.bedrock.invoke_model(modelId=self.model, body=body)["body"].read())
+        return out["embedding"], out["inputTextTokenCount"]
+
+    def documents(self, texts: list[str]) -> list[list[float]]:
+        with ThreadPoolExecutor(4) as pool:
+            results = list(pool.map(self._one, texts))
+        self._count(sum(n for _, n in results))
+        return [v for v, _ in results]
+
+    def query(self, text: str) -> list[float]:
+        vector, tokens = self._one(text)
+        self._count(tokens)
+        return vector
+
+    def _count(self, tokens: int) -> None:
+        add_usage(tokens, 0, cost_usd(self.model, tokens, 0))
+
+
+def load_secrets(path: str, region: str) -> None:
+    """Copy secrets from Parameter Store into the environment when the function starts."""
+    import os
+
+    for page in boto3.client("ssm", region_name=region).get_paginator("get_parameters_by_path").paginate(Path=path, WithDecryption=True):
+        for p in page["Parameters"]:
+            os.environ[p["Name"].removeprefix(path)] = p["Value"]
 
 
 def database_token(host: str, port: int, user: str, region: str) -> str:

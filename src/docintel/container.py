@@ -52,13 +52,19 @@ def make_embedder(s: Settings) -> Embedder:
     if s.embedder == "openai":
         from .adapters.embeddings import OpenAIEmbedder
         return OpenAIEmbedder(s.embed_dim)
+    if s.embedder == "bedrock":
+        from .adapters.aws import BedrockEmbedder
+        return BedrockEmbedder(s.bedrock_embed_model, s.embed_dim, s.aws_region)
     from .adapters.embeddings import FastEmbedder
     return FastEmbedder()
 
 
-def make_reranker(s: Settings) -> Reranker | None:
+def make_reranker(s: Settings, llm: Gateway) -> Reranker | None:
     if s.reranker == "none":
         return None
+    if s.reranker == "llm":
+        from .retrieval.llm_rerank import LLMReranker
+        return LLMReranker(llm)
     from .adapters.embeddings import CrossEncoderReranker
     return CrossEncoderReranker()
 
@@ -85,7 +91,12 @@ def make_readers(s: Settings, llm: Gateway) -> tuple[Ocr, Ocr | None]:
     from .adapters.ocr import TesseractOcr
     from .adapters.vision import LlamaParseReader, ModelReader
 
-    ocr = LlamaParseReader(s.llamaparse_tier, instead=TesseractOcr()) if s.ocr == "llamaparse" else TesseractOcr()
+    ocr: Ocr = TesseractOcr()
+    if s.ocr == "textract":
+        from .adapters.aws import TextractOcr
+        ocr = TextractOcr(s.aws_region)
+    elif s.ocr == "llamaparse":
+        ocr = LlamaParseReader(s.llamaparse_tier, instead=ocr)
     if s.figures == "llamaparse":
         return ocr, LlamaParseReader(s.llamaparse_tier)
     return ocr, ModelReader(llm) if s.figures == "model" else None
@@ -112,7 +123,7 @@ def build(settings: Settings) -> App:
     embedder = make_embedder(settings)
     if embedder.dim != settings.embed_dim:
         raise ValueError(f"EMBED_DIM is {settings.embed_dim} but {embedder.name} makes {embedder.dim} numbers")
-    retriever = Retriever(Search(db), embedder, make_reranker(settings), llm, settings)
+    retriever = Retriever(Search(db), embedder, make_reranker(settings, llm), llm, settings)
     ocr, figures = make_readers(settings, llm)
     pipeline = Pipeline(db, store, ocr, llm, embedder, settings, figures)
     documents = DocumentService(db, store, queue, settings)

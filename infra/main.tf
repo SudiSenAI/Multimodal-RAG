@@ -3,11 +3,15 @@
 #   step 2   files_and_queue.tf    S3 and SQS. The program and the database stay on your laptop.
 #   step 3   database.sh           Aurora, a Postgres that sleeps when nobody asks.
 #   step 5   functions.tf          The program itself. Now you can close the laptop.
+#            permissions.tf        Who may do what. Each function gets only what it uses.
+#
+# There is no server, no load balancer, no NAT gateway and no VPC. Those four are what usually eats the credits.
 
 terraform {
   required_version = ">= 1.9"
   required_providers {
-    aws = { source = "hashicorp/aws", version = "~> 6.75" }
+    aws    = { source = "hashicorp/aws", version = "~> 6.75" }
+    random = { source = "hashicorp/random", version = "~> 3.6" }
   }
 }
 

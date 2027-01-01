@@ -6,9 +6,9 @@ container.py is the only file that knows which one is used. We move to the cloud
     port           laptop                  cloud
     ObjectStore    a folder                S3
     JobQueue       a Postgres table        SQS
-    Ocr            Tesseract               LlamaParse, also for charts
-    Embedder       fastembed (free)        OpenAI
-    Reranker       a small cross-encoder
+    Ocr            Tesseract               Textract, or LlamaParse, also for charts
+    Embedder       fastembed (free)        Bedrock or OpenAI
+    Reranker       a small cross-encoder   a small language model
 
 The database is not in this list: see db.py. Postgres on the laptop and Aurora on AWS speak the same language, so only its address changes.
 """
