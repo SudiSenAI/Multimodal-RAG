@@ -292,8 +292,13 @@ FIGURES=model
 
 Extraction happens during ingestion, so run `uv run docintel load --again` to process loaded documents with the new model.
 
-> [!IMPORTANT]
-> The daily budget only counts models that are listed in `src/docintel/models/prices.py`. A model that is not listed is recorded as costing $0 and never triggers the limit. Add its price before you rely on `DAILY_BUDGET_USD`.
+To cap what the system spends on language models, set a daily budget with the `DAILY_BUDGET_USD` environment variable, or in `.env`. The default is $1.00 a day across all users. When it is reached, further model calls are refused until the next day.
+
+```dotenv
+DAILY_BUDGET_USD=5.00
+```
+
+On AWS, set it with `TF_VAR_daily_ai_budget_usd` before deploying.
 
 ### Stop and reset
 
@@ -593,7 +598,6 @@ LANGFUSE_SECRET_KEY=sk-lf-laptop
 - [ ] Set a long random `AUTH_SECRET`. The AWS deployment generates one.
 - [ ] Change the database passwords. Local defaults are in `docker-compose.yml` and `migrations/001_documents.sql`, and port 5433 is published on all interfaces.
 - [ ] Define your tenants. The list in `api/app.py` contains demo companies.
-- [ ] Add a price for your model in `models/prices.py` so that the budget applies.
 - [ ] Protect the Terraform state, because it contains secrets.
 - [ ] Set up and test database backups.
 
